@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeResultUrl, fuseRanked } from '../src/rank.ts';
 import { authorityFor, lexicalCoverage, rankAndDiversify, registrableDomain } from '../src/rerank.ts';
-import { detectTopic, enginesForTopic } from '../src/intent.ts';
+import { detectTopic, enginesForTopic, searxngCategoryForTopic } from '../src/intent.ts';
 import { decodeHtmlEntities, stripHtml } from '../src/http.ts';
+import { relativeToIso, publishedAtOf } from '../src/dates.ts';
 import type { SearchResult } from '../src/env.ts';
 
 function hit(engine: string, url: string, title = url, description = ''): SearchResult {
@@ -106,4 +107,34 @@ test('rankAndDiversify drops zero-coverage junk when a relevant hit exists', () 
     const ranked = rankAndDiversify(query, fused, 5);
     assert.ok(ranked.every((result) => result.url !== 'https://www.microsoft.com/'), 'keyword-less junk is dropped');
     assert.equal(ranked[0].url, 'https://example.org/forest');
+});
+
+test('detectTopic routes Hindi current-affairs queries to news', () => {
+    assert.equal(detectTopic('आज के करेंट अफेयर्स'), 'news');
+    assert.equal(detectTopic('भारत की ताज़ा खबरें'), 'news');
+    assert.equal(detectTopic('आज का मौसम दिल्ली'), 'news');
+    // Not every Devanagari query is news; without a news word it stays general.
+    assert.equal(detectTopic('आरबीआई मौद्रिक नीति 2026'), 'general');
+    // A Hindi/English technical query still routes by its code terms.
+    assert.equal(detectTopic('python asyncio tutorial'), 'code');
+});
+
+test('searxngCategoryForTopic selects news only for the news topic', () => {
+    assert.equal(searxngCategoryForTopic('news'), 'news');
+    assert.equal(searxngCategoryForTopic('general'), undefined);
+    assert.equal(searxngCategoryForTopic('code'), undefined);
+    assert.equal(searxngCategoryForTopic('academic'), undefined);
+});
+
+
+test('relativeToIso expands SearXNG pubdate values', () => {
+    const now = Date.parse('2026-12-01T12:00:00Z');
+    assert.equal(relativeToIso('18 hours ago', now), '2026-11-30T18:00:00.000Z');
+    assert.equal(relativeToIso('3 days ago', now), '2026-11-28T12:00:00.000Z');
+    assert.equal(relativeToIso('just now', now), '2026-12-01T12:00:00.000Z');
+    assert.equal(relativeToIso('2024-12-19T04:52:43', now), '2024-12-19T04:52:43.000Z');
+    assert.equal(relativeToIso('not a date', now), undefined);
+    // Absolute date wins; relative is the fallback.
+    assert.equal(publishedAtOf('2024-12-19T04:52:43', '3 days ago', now), '2024-12-19T04:52:43.000Z');
+    assert.equal(publishedAtOf(null, '18 hours ago', now), '2026-11-30T18:00:00.000Z');
 });

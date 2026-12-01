@@ -1,5 +1,6 @@
 import type { SearchResult } from '../env';
 import { fetchJson, stripHtml } from '../http';
+import { publishedAtOf } from '../dates';
 
 const USER_AGENT = 'open-websearch-cloudflare/0.1 (+https://github.com/Aas-ee/open-webSearch)';
 
@@ -9,6 +10,10 @@ interface SearxngResult {
     content?: string;
     engine?: string;
     engines?: string[];
+    /** Absolute publication time (ISO-8601) when the engine supplies one. */
+    publishedDate?: string | null;
+    /** Human/relative date, e.g. "18 hours ago"; the only date most engines give. */
+    pubdate?: string | null;
 }
 
 interface SearxngResponse {
@@ -84,12 +89,14 @@ async function searchSearxngOnce(
             }
             seen.add(url);
             const contributing = item.engines?.length ? item.engines : item.engine ? [item.engine] : [];
+            const publishedAt = publishedAtOf(item.publishedDate, item.pubdate);
             results.push({
                 title,
                 url,
                 description: stripHtml(item.content || ''),
                 source: contributing.join(', '),
                 engine: 'searxng',
+                ...(publishedAt ? { publishedAt } : {}),
                 ...(contributing.length > 1 ? { engines: [...contributing] } : {})
             });
         }

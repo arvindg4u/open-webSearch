@@ -5,7 +5,7 @@ import { fuseRanked } from './rank';
 import type { RankedResult } from './rerank';
 import { rankAndDiversify, registrableDomain } from './rerank';
 import type { ResolvedTopic } from './intent';
-import { detectTopic, enginesForTopic } from './intent';
+import { detectTopic, enginesForTopic, searxngCategoryForTopic } from './intent';
 import { CircuitBreaker } from './circuit';
 import { searchDuckDuckGo } from './engines/duckduckgo';
 import { searchBing } from './engines/bing';
@@ -117,7 +117,7 @@ async function withRetry<T>(operation: () => Promise<T>, attempts = 2): Promise<
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
-async function runEngine(engine: SupportedEngine, query: string, limit: number, env: Env): Promise<SearchResult[]> {
+async function runEngine(engine: SupportedEngine, query: string, limit: number, env: Env, searxngCategories?: string): Promise<SearchResult[]> {
     switch (engine) {
         case 'duckduckgo':
             return searchDuckDuckGo(query, limit);
@@ -128,7 +128,8 @@ async function runEngine(engine: SupportedEngine, query: string, limit: number, 
         case 'searxng':
             return searchSearxng(query, limit, {
                 baseUrl: readConfig(env).searxngUrl || '',
-                apiKey: readConfig(env).searxngApiKey
+                apiKey: readConfig(env).searxngApiKey,
+                categories: searxngCategories
             });
         case 'github':
             return searchGitHub(query, limit);
@@ -184,9 +185,19 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
         }
     }
 
-    // Over-fetch so reranking and diversity have room to choose.
+    // Over-fetch so reranking and diversity have room to choose. The scrapers
+    // (DuckDuckGo HTML, Bing RSS) return a short first page, so a modest slice
+    // covers them. SearXNG is a meta-aggregator that returns 20+ results per
+    // page; an equal slice starves it (a limit=8 search fetched only 4, then
+    // coverage filtering left ~1 result while SearXNG alone held 20), so give
+    // it the full candidate depth and split the rest among the other engines.
     const candidateLimit = Math.min(50, Math.max(limit * 2, limit + 5));
-    const limits = distributeLimit(candidateLimit, engines.length);
+    const searxngLimit = Math.min(50, Math.max(limit * 3, 20));
+    const nonSearxng = engines.filter((engine) => engine !== 'searxng');
+    const otherLimits = distributeLimit(candidateLimit, Math.max(1, nonSearxng.length));
+    let otherIndex = 0;
+    const limits = engines.map((engine) => (engine === 'searxng' ? searxngLimit : otherLimits[otherIndex++]));
+    const searxngCategories = searxngCategoryForTopic(topic);
     const breaker = new CircuitBreaker(env.CACHE, 3, 60);
 
     const outcomes = await Promise.all(
@@ -206,7 +217,7 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
             }
 
             try {
-                const results = await withRetry(() => runEngine(engine, query, limits[index], env));
+                const results = await withRetry(() => runEngine(engine, query, limits[index], env, searxngCategories));
                 await breaker.recordSuccess(engine);
                 return { engine, ok: true, resultCount: results.length, durationMs: Date.now() - startedAt, results };
             } catch (error) {
