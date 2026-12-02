@@ -9,7 +9,8 @@ import { detectTopic, enginesForTopic, searxngCategoryForTopic, wikipediaLangFor
 import { CircuitBreaker } from './circuit';
 import { searchDuckDuckGo } from './engines/duckduckgo';
 import { searchBing } from './engines/bing';
-import { searchSearxng } from './engines/searxng';
+import { searchSearxngDetailed } from './engines/searxng';
+import type { SearxngExtras } from './engines/searxng';
 import { searchWikipedia } from './engines/wikipedia';
 import { searchGitHub } from './engines/github';
 import { searchStackExchange } from './engines/stackexchange';
@@ -23,9 +24,17 @@ export interface SearchInput {
     limit?: number;
     /** Cap results per registrable domain (default 2). */
     maxPerDomain?: number;
+    /** 'day' | 'week' | 'month' | 'year'; omitted leaves SearXNG's default (any time). */
+    timeRange?: 'day' | 'week' | 'month' | 'year';
+    /** Language code ('en', 'hi', ...) or 'all'; omitted uses the instance default. */
+    language?: string;
+    /** 0 none, 1 moderate, 2 strict; omitted uses the instance default. */
+    safesearch?: 0 | 1 | 2;
 }
 
 export interface RankedSearchResult {
+    /** 1-indexed position in this result list, stable for citation. */
+    position: number;
     title: string;
     url: string;
     description: string;
@@ -65,6 +74,12 @@ export interface SearchOutput {
     results: RankedSearchResult[];
     engineStats: EngineStat[];
     quality: SearchQuality;
+    /** Instant answers SearXNG computed (currency, averages, hashes, time). */
+    answers?: string[];
+    /** Query-refinement suggestions from the upstream engines. */
+    suggestions?: string[];
+    /** Model-facing notes about degradation (e.g. an engine was rate-limited). */
+    notices?: string[];
     cached?: boolean;
 }
 
@@ -117,35 +132,53 @@ async function withRetry<T>(operation: () => Promise<T>, attempts = 2): Promise<
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
-async function runEngine(engine: SupportedEngine, query: string, limit: number, env: Env, searxngCategories?: string): Promise<SearchResult[]> {
+interface EngineRun {
+    results: SearchResult[];
+    extras?: SearxngExtras;
+}
+
+async function runEngine(engine: SupportedEngine, query: string, limit: number, env: Env, options: {
+    searxngCategories?: string;
+    timeRange?: 'day' | 'week' | 'month' | 'year';
+    language?: string;
+    safesearch?: 0 | 1 | 2;
+}): Promise<EngineRun> {
     switch (engine) {
         case 'duckduckgo':
-            return searchDuckDuckGo(query, limit);
+            return { results: await searchDuckDuckGo(query, limit) };
         case 'bing':
-            return searchBing(query, limit);
+            return { results: await searchBing(query, limit) };
         case 'wikipedia':
-            return searchWikipedia(query, limit, { lang: wikipediaLangFor(query, readConfig(env).wikipediaLang) });
-        case 'searxng':
-            return searchSearxng(query, limit, {
+            return { results: await searchWikipedia(query, limit, { lang: wikipediaLangFor(query, readConfig(env).wikipediaLang) }) };
+        case 'searxng': {
+            const detailed = await searchSearxngDetailed(query, limit, {
                 baseUrl: readConfig(env).searxngUrl || '',
                 apiKey: readConfig(env).searxngApiKey,
-                categories: searxngCategories
+                categories: options.searxngCategories,
+                timeRange: options.timeRange,
+                language: options.language,
+                safesearch: options.safesearch
             });
+            return { results: detailed.results, extras: detailed.extras };
+        }
         case 'github':
-            return searchGitHub(query, limit);
+            return { results: await searchGitHub(query, limit) };
         case 'stackexchange':
-            return searchStackExchange(query, limit);
+            return { results: await searchStackExchange(query, limit) };
         case 'hackernews':
-            return searchHackerNews(query, limit);
+            return { results: await searchHackerNews(query, limit) };
         case 'arxiv':
-            return searchArxiv(query, limit);
+            return { results: await searchArxiv(query, limit) };
         default:
-            return [];
+            return { results: [] };
     }
 }
 
 function toRankedOutput(results: RankedResult[]): RankedSearchResult[] {
-    return results.map((result) => ({
+    // A stable 1-indexed position lets an agent cite "result 3" unambiguously
+    // (Firecrawl stamps this for the same reason). Nothing reorders after this.
+    return results.map((result, index) => ({
+        position: index + 1,
         title: result.title,
         url: result.url,
         description: result.description,
@@ -177,7 +210,7 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
     const { engines, topic } = resolveTargets(env, input);
 
     const cache = new KvTtlCache<SearchOutput>(env.CACHE);
-    const cacheKey = buildCacheKey({ q: query, engines: engines.join(','), limit, maxPerDomain });
+    const cacheKey = buildCacheKey({ q: query, engines: engines.join(','), limit, maxPerDomain, tr: input.timeRange ?? '', lang: input.language ?? '', safe: input.safesearch ?? '' });
     if (config.searchCacheTtlSeconds > 0) {
         const cached = await cache.get(cacheKey);
         if (cached) {
@@ -201,7 +234,7 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
     const breaker = new CircuitBreaker(env.CACHE, 3, 60);
 
     const outcomes = await Promise.all(
-        engines.map(async (engine, index): Promise<EngineStat & { results: SearchResult[] }> => {
+        engines.map(async (engine, index): Promise<EngineStat & { results: SearchResult[]; extras?: SearxngExtras }> => {
             const startedAt = Date.now();
 
             if (await breaker.isOpen(engine)) {
@@ -217,9 +250,14 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
             }
 
             try {
-                const results = await withRetry(() => runEngine(engine, query, limits[index], env, searxngCategories));
+                const run = await withRetry(() => runEngine(engine, query, limits[index], env, {
+                    searxngCategories,
+                    timeRange: input.timeRange,
+                    language: input.language,
+                    safesearch: input.safesearch
+                }));
                 await breaker.recordSuccess(engine);
-                return { engine, ok: true, resultCount: results.length, durationMs: Date.now() - startedAt, results };
+                return { engine, ok: true, resultCount: run.results.length, durationMs: Date.now() - startedAt, results: run.results, extras: run.extras };
             } catch (error) {
                 await breaker.recordFailure(engine);
                 return {
@@ -257,13 +295,44 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
     // incidental term match (e.g. "set" in "set CORS") is not a real hit.
     const degraded = ranked.length === 0 || topCoverage < 0.5 || topRelevance < 0.2;
 
+    // Collect SearXNG's non-result envelope parts (answers/suggestions) and any
+    // engine that reported unhealthy, so the caller sees capability we would
+    // otherwise discard.
+    const answers = new Set<string>();
+    const suggestions = new Set<string>();
+    const unresponsive = new Map<string, string>();
+    for (const outcome of outcomes) {
+        const extras = outcome.extras;
+        if (!extras) {
+            continue;
+        }
+        for (const answer of extras.answers) answers.add(answer);
+        for (const suggestion of extras.suggestions) suggestions.add(suggestion);
+        for (const entry of extras.unresponsiveEngines) {
+            if (!unresponsive.has(entry.engine)) {
+                unresponsive.set(entry.engine, entry.reason);
+            }
+        }
+    }
+    const notices: string[] = [];
+    for (const [engine, reason] of unresponsive) {
+        notices.push(`${engine} was unavailable for this query (${reason}); results may be thinner than usual.`);
+    }
+    const skippedEngines = outcomes.filter((outcome) => outcome.skipped).map((outcome) => outcome.engine);
+    if (skippedEngines.length > 0) {
+        notices.push(`${skippedEngines.join(', ')} skipped by the circuit breaker after repeated failures; retried automatically in about a minute.`);
+    }
+
     const output: SearchOutput = {
         query,
         topic,
         engines,
         totalResults: ranked.length,
         results: toRankedOutput(ranked),
-        engineStats: outcomes.map(({ results: _results, ...stat }) => stat),
+        engineStats: outcomes.map(({ results: _results, extras: _extras, ...stat }) => stat),
+        ...(answers.size > 0 ? { answers: [...answers] } : {}),
+        ...(suggestions.size > 0 ? { suggestions: [...suggestions] } : {}),
+        ...(notices.length > 0 ? { notices } : {}),
         quality: {
             topRelevance: Number(topRelevance.toFixed(3)),
             topCoverage: Number(topCoverage.toFixed(2)),

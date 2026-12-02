@@ -5,6 +5,7 @@ import type { Env } from './env';
 import { fetchPage } from './fetchPage';
 import { runSearch } from './search';
 import { searchAndFetch } from './evidence';
+import { getSearchCapabilities } from './capabilities';
 
 const VERSION = '0.1.0';
 const TOPICS = ['auto', 'general', 'code', 'news', 'academic'] as const;
@@ -14,7 +15,7 @@ const INSTRUCTIONS = [
     'Use `search` to find pages. It auto-detects the topic (general/code/news/academic), fans out to the matching free engines (Bing, Wikipedia, GitHub, Stack Exchange, Hacker News, arXiv, and SearXNG when configured), fuses them with reciprocal rank fusion, then reranks by lexical relevance, source authority and freshness.',
     'Use `searchAndFetch` when you need evidence, not just links: it searches, fetches the top pages as Markdown, and returns them under a character budget in one call.',
     'Use `fetchWebContent` to read a specific page. It handles HTML, PDFs, and a site\'s /llms.txt index, and is chunked: pass `startIndex` from `nextStartIndex` to continue.',
-    'Set `engines` or `topic` only when you need to override the automatic routing.'
+    'Set `engines` or `topic` only when you need to override the automatic routing; call `list_engines` first to see valid engine and category names. `search` also accepts `timeRange` (day/week/month/year), `language`, and `safesearch`. It returns instant `answers` when SearXNG computes one (e.g. currency) and `notices` when an upstream engine was unavailable.'
 ].join(' ');
 
 function errorText(tool: string, error: unknown): string {
@@ -45,7 +46,10 @@ function createServer(env: Env): McpServer {
                 limit: z.number().int().min(1).max(50).default(10),
                 engines: z.array(z.string()).optional(),
                 topic: z.enum(TOPICS).default('auto'),
-                maxPerDomain: z.number().int().min(1).max(10).optional()
+                maxPerDomain: z.number().int().min(1).max(10).optional(),
+                timeRange: z.enum(['day', 'week', 'month', 'year']).optional(),
+                language: z.string().optional(),
+                safesearch: z.union([z.literal(0), z.literal(1), z.literal(2)]).optional()
             }),
             annotations: { readOnlyHint: true, openWorldHint: true }
         },
@@ -56,10 +60,31 @@ function createServer(env: Env): McpServer {
                     limit: args.limit,
                     engines: args.engines,
                     topic: args.topic,
-                    maxPerDomain: args.maxPerDomain
+                    maxPerDomain: args.maxPerDomain,
+                    timeRange: args.timeRange,
+                    language: args.language,
+                    safesearch: args.safesearch
                 }));
             } catch (error) {
                 return { content: [{ type: 'text', text: errorText('search', error) }], isError: true };
+            }
+        }
+    );
+
+    server.registerTool(
+        'list_engines',
+        {
+            title: 'List search capabilities',
+            description:
+                'Discover the real search categories, upstream engines, and language codes this server can use, plus the valid values for the `engines` argument of `search`. Call this before a filtered search (categories/engines/language/timeRange) so you use names that actually exist — SearXNG silently ignores unknown names, which turns a filtered search into an unfiltered one.',
+            inputSchema: z.object({}),
+            annotations: { readOnlyHint: true, openWorldHint: false }
+        },
+        async (): Promise<CallToolResult> => {
+            try {
+                return textResult(await getSearchCapabilities(env));
+            } catch (error) {
+                return { content: [{ type: 'text', text: errorText('list_engines', error) }], isError: true };
             }
         }
     );

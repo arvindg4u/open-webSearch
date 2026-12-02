@@ -83,8 +83,21 @@ export function authorityFor(url: string): number {
     return 0.55;
 }
 
+/**
+ * Search operators (`site:`, `inurl:`, `intitle:`, `filetype:`, `ext:`) are
+ * directives to the upstream engine, not terms an ordinary result page will
+ * contain. Counting them as relevance terms marked correct results as degraded
+ * (e.g. "site:docs.python.org asyncio" scored 0.33). Strip them (and the quotes
+ * around a quoted phrase) before scoring.
+ */
+const OPERATOR_TOKEN = /(?:^|\s)-?(?:site|inurl|intitle|filetype|ext):\S+/gi;
+
+function stripOperators(query: string): string {
+    return query.replace(/"[^"]*"/g, (phrase) => phrase.slice(1, -1)).replace(OPERATOR_TOKEN, ' ');
+}
+
 function queryTerms(query: string): string[] {
-    return [...new Set(tokenize(query).filter((token) => token.length > 1 && !STOPWORDS.has(token)))];
+    return [...new Set(tokenize(stripOperators(query)).filter((token) => token.length > 1 && !STOPWORDS.has(token)))];
 }
 
 /** Fraction of distinct query terms that appear anywhere in the result. */

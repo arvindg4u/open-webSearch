@@ -28,9 +28,10 @@ deployment shape as the `Sink` project (stateless MCP handler, KV, `wrangler.jso
 
 | Tool | Purpose |
 | --- | --- |
-| `search` | Multi-engine search with topic routing, RRF, reranking, per-domain diversity, and an engine-health + quality report. |
+| `search` | Multi-engine search with topic routing, RRF, reranking, per-domain diversity, and an engine-health + quality report. Exposes SearXNG's `timeRange`/`language`/`safesearch`, returns instant `answers` (currency, averages, hashes) and model-facing `notices` when an upstream engine is rate-limited. |
+| `list_engines` | Discover the real categories, upstream engines, and language codes the instance serves (from SearXNG `/config`), plus the valid `engines` argument values. Call before a filtered search — SearXNG silently ignores unknown names. |
 | `searchAndFetch` | Search, then fetch the top results as Markdown under a total character budget. Returns ranked, cited evidence. |
-| `fetchWebContent` | Fetch one URL as Markdown. Handles HTML, **PDFs** (native extraction), and a site's **`/llms.txt`** index; chunked via `startIndex`. |
+| `fetchWebContent` | Fetch one URL as Markdown. Handles HTML, **PDFs** (native extraction), and a site's **`/llms.txt`** index; content-negotiates `Accept: text/markdown`; chunked via `startIndex`. |
 
 ## Free engines
 
@@ -177,7 +178,8 @@ It binds **8899**, not 8888: on hosts where a VPN/proxy toolkit uses
 misleading 404 from SearXNG instead of a clean connection-refused.
 
 `searxng/settings.yml` enables JSON output (`search.formats: [html, json]`),
-which this Worker requires.
+which this Worker requires. The Worker also reads `/config` (for `list_engines`); if your
+SearXNG sits behind a proxy that only forwards `/search`, also allow `/config`.
 
 ## Layout
 

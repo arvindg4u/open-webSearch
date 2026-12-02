@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeResultUrl, fuseRanked } from '../src/rank.ts';
-import { authorityFor, lexicalCoverage, rankAndDiversify, registrableDomain } from '../src/rerank.ts';
+import { authorityFor, lexicalCoverage, lexicalRelevance, rankAndDiversify, registrableDomain } from '../src/rerank.ts';
 import { detectTopic, enginesForTopic, searxngCategoryForTopic, wikipediaLangFor } from '../src/intent.ts';
 import { decodeHtmlEntities, stripHtml } from '../src/http.ts';
 import { relativeToIso, publishedAtOf } from '../src/dates.ts';
@@ -153,4 +153,19 @@ test('wikipediaLangFor routes Devanagari to hi, keeps the default otherwise', ()
     assert.equal(wikipediaLangFor('cloudflare workers kv', 'en'), 'en');
     // A configured non-English default is preserved for Latin queries.
     assert.equal(wikipediaLangFor('asyncio tutorial', 'de'), 'de');
+});
+
+
+test('lexical scoring ignores search operators so operator queries are not degraded', () => {
+    const query = 'site:docs.python.org asyncio';
+    const good = hit('searxng', 'https://docs.python.org/3/library/asyncio.html', 'asyncio — Asynchronous I/O', 'asyncio library reference');
+    // Without stripping, site:/docs.python.org: leak into the term set and tank the score.
+    assert.ok(lexicalCoverage(query, good) >= 0.99, 'the only real term is asyncio');
+    assert.ok(lexicalRelevance(query, good) >= 0.9);
+});
+
+test('a quoted phrase is scored as its words, not as one un-matchable token', () => {
+    const query = '"model context protocol"';
+    const good = hit('searxng', 'https://modelcontextprotocol.io/', 'Model Context Protocol', 'the model context protocol spec');
+    assert.ok(lexicalCoverage(query, good) >= 0.99);
 });
