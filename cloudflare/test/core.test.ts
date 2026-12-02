@@ -138,3 +138,11 @@ test('relativeToIso expands SearXNG pubdate values', () => {
     assert.equal(publishedAtOf('2024-12-19T04:52:43', '3 days ago', now), '2024-12-19T04:52:43.000Z');
     assert.equal(publishedAtOf(null, '18 hours ago', now), '2026-11-30T18:00:00.000Z');
 });
+
+
+test('DuckDuckGo is not in the automatic clusters', () => {
+    const all = ['duckduckgo', 'bing', 'wikipedia', 'searxng', 'github', 'stackexchange', 'hackernews', 'arxiv'] as const;
+    for (const topic of ['general', 'code', 'news', 'academic'] as const) {
+        assert.ok(!enginesForTopic(topic, [...all]).includes('duckduckgo'), `${topic} must not auto-route to duckduckgo`);
+    }
+});

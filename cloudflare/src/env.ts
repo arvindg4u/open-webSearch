@@ -68,10 +68,13 @@ export function readConfig(env: Env): RuntimeConfig {
         .map((value) => value.trim().toLowerCase())
         .filter((value): value is SupportedEngine => (SUPPORTED_ENGINES as readonly string[]).includes(value));
 
-    const requestedDefault = (env.DEFAULT_SEARCH_ENGINE || 'duckduckgo').trim().toLowerCase() as SupportedEngine;
+    // `bing`, not `duckduckgo`: this fallback is only used when a request names
+    // no usable engine, so it should be one that actually answers from a
+    // datacenter IP. DuckDuckGo stays available for explicit requests.
+    const requestedDefault = (env.DEFAULT_SEARCH_ENGINE || 'bing').trim().toLowerCase() as SupportedEngine;
     const defaultEngine = (SUPPORTED_ENGINES as readonly string[]).includes(requestedDefault)
         ? requestedDefault
-        : 'duckduckgo';
+        : 'bing';
 
     // Default to every engine that can actually answer: SearXNG is only
     // available when a URL is configured, so an unconfigured instance does not

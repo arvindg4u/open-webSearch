@@ -186,11 +186,11 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
     }
 
     // Over-fetch so reranking and diversity have room to choose. The scrapers
-    // (DuckDuckGo HTML, Bing RSS) return a short first page, so a modest slice
-    // covers them. SearXNG is a meta-aggregator that returns 20+ results per
-    // page; an equal slice starves it (a limit=8 search fetched only 4, then
-    // coverage filtering left ~1 result while SearXNG alone held 20), so give
-    // it the full candidate depth and split the rest among the other engines.
+    // (Bing RSS) return a short first page, so a modest slice covers them.
+    // SearXNG is a meta-aggregator that returns 20+ results per page; an equal
+    // slice starves it (a limit=8 search fetched only 4, then coverage filtering
+    // left ~1 result while SearXNG alone held 20), so give it the full candidate
+    // depth and split the rest among the other engines.
     const candidateLimit = Math.min(50, Math.max(limit * 2, limit + 5));
     const searxngLimit = Math.min(50, Math.max(limit * 3, 20));
     const nonSearxng = engines.filter((engine) => engine !== 'searxng');

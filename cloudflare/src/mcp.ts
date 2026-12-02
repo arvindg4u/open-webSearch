@@ -11,7 +11,7 @@ const TOPICS = ['auto', 'general', 'code', 'news', 'academic'] as const;
 
 const INSTRUCTIONS = [
     'Open WebSearch is a keyless web search and page-fetch server.',
-    'Use `search` to find pages. It auto-detects the topic (general/code/news/academic), fans out to the matching free engines (DuckDuckGo, Bing, Wikipedia, GitHub, Stack Exchange, Hacker News, arXiv, and SearXNG when configured), fuses them with reciprocal rank fusion, then reranks by lexical relevance, source authority and freshness.',
+    'Use `search` to find pages. It auto-detects the topic (general/code/news/academic), fans out to the matching free engines (Bing, Wikipedia, GitHub, Stack Exchange, Hacker News, arXiv, and SearXNG when configured), fuses them with reciprocal rank fusion, then reranks by lexical relevance, source authority and freshness.',
     'Use `searchAndFetch` when you need evidence, not just links: it searches, fetches the top pages as Markdown, and returns them under a character budget in one call.',
     'Use `fetchWebContent` to read a specific page. It handles HTML, PDFs, and a site\'s /llms.txt index, and is chunked: pass `startIndex` from `nextStartIndex` to continue.',
     'Set `engines` or `topic` only when you need to override the automatic routing.'
@@ -39,7 +39,7 @@ function createServer(env: Env): McpServer {
         {
             title: 'Search',
             description:
-                'Search the web without an API key. The topic is auto-detected and routed to the matching free engines (DuckDuckGo, Bing, Wikipedia, GitHub, Stack Exchange, Hacker News, arXiv, SearXNG when configured), fused with reciprocal rank fusion, then reranked by relevance, authority and freshness with per-domain diversity. Returns results plus per-engine health.',
+                'Search the web without an API key. The topic is auto-detected and routed to the matching free engines (Bing, Wikipedia, GitHub, Stack Exchange, Hacker News, arXiv, SearXNG when configured), fused with reciprocal rank fusion, then reranked by relevance, authority and freshness with per-domain diversity. Returns results plus per-engine health.',
             inputSchema: z.object({
                 query: z.string().min(1, 'Search query must not be empty'),
                 limit: z.number().int().min(1).max(50).default(10),

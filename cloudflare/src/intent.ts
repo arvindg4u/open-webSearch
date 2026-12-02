@@ -34,14 +34,14 @@ export function detectTopic(query: string): ResolvedTopic {
 
 const CLUSTERS: Record<ResolvedTopic, SupportedEngine[]> = {
     // General web: SearXNG (when configured) is the strongest broad index, so
-    // it leads; DuckDuckGo/Bing/Wikipedia cover the rest.
-    general: ['searxng', 'duckduckgo', 'bing', 'wikipedia'],
+    // it leads; Bing and Wikipedia cover the rest.
+    general: ['searxng', 'bing', 'wikipedia'],
     // Code: authoritative repo + Q&A verticals, plus broad indexes for the long tail.
-    code: ['github', 'stackexchange', 'searxng', 'duckduckgo', 'bing'],
+    code: ['github', 'stackexchange', 'searxng', 'bing'],
     // News: discussion signal + broad indexes.
-    news: ['hackernews', 'searxng', 'duckduckgo', 'bing'],
+    news: ['hackernews', 'searxng', 'bing'],
     // Academic: papers + encyclopedic background + broad indexes.
-    academic: ['arxiv', 'wikipedia', 'searxng', 'duckduckgo']
+    academic: ['arxiv', 'wikipedia', 'searxng']
 };
 
 /** Pick the engine cluster for a topic, keeping only engines that are enabled. */

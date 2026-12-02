@@ -51,10 +51,15 @@ deployment shape as the `Sink` project (stateless MCP handler, KV, `wrangler.jso
 
 | Topic | Engines |
 | --- | --- |
-| `general` | duckduckgo, bing, wikipedia |
-| `code` | github, stackexchange, duckduckgo, bing |
-| `news` | hackernews, duckduckgo, bing |
-| `academic` | arxiv, wikipedia, duckduckgo |
+| `general` | searxng, bing, wikipedia |
+| `code` | github, stackexchange, searxng, bing |
+| `news` | hackernews, searxng, bing |
+| `academic` | arxiv, wikipedia, searxng |
+
+Request `engines: ["duckduckgo"]` explicitly to use DuckDuckGo; it is left out of
+the automatic clusters because its HTML endpoint is CAPTCHA-blocked from
+datacenter/edge IPs, which both returns nothing and adds a multi-second timeout
+(the circuit breaker then skips it for 60 s).
 
 Override with `topic` or an explicit `engines` list.
 
@@ -132,7 +137,7 @@ npm run typecheck
 | `WIKIPEDIA_LANG` | `en` | Wikipedia language subdomain |
 | `SEARCH_CACHE_TTL_SECONDS` | `300` | KV cache TTL; `0` disables |
 | `ALLOWED_SEARCH_ENGINES` | all available | Comma-separated allowlist |
-| `DEFAULT_SEARCH_ENGINE` | `duckduckgo` | Fallback when a request names an unavailable engine |
+| `DEFAULT_SEARCH_ENGINE` | `bing` | Fallback when a request names no usable engine |
 | `JINA_READER_ENABLED` | `false` | Enable the Jina Reader fallback |
 | `JINA_API_KEY` | _(unset)_ | Optional Jina key (higher rate limit) |
 | `JINA_READER_BASE_URL` | `https://r.jina.ai` | Reader base URL override |
@@ -140,9 +145,9 @@ npm run typecheck
 
 ## The one real limitation: free general web
 
-Keyless **general-web** indexes are the weak link from datacenter and edge IPs:
-DuckDuckGo often returns nothing, Bing's RSS feed is low quality, Brave returns
-429, Mojeek 403. The verticals (Wikipedia, GitHub, Stack Exchange, Hacker News,
+Keyless **general-web** indexes are the weak link from datacenter and edge IPs.
+DuckDuckGo's HTML endpoint is CAPTCHA-blocked here and is therefore not in the
+default clusters; Bing's RSS feed is low quality; Brave returns 429; Mojeek 403. The verticals (Wikipedia, GitHub, Stack Exchange, Hacker News,
 arXiv) are reliable because they are real APIs, and the reranker promotes them —
 which is why `topic: code`/`academic` work well while broad `general` searches
 can be thin. The `quality.degraded` flag surfaces exactly this.
