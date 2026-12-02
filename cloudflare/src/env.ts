@@ -4,7 +4,7 @@
  * binding is supplied by `wrangler.jsonc`.
  */
 export interface KvNamespace {
-    get(key: string, type: 'json'): Promise<unknown>;
+    get(key: string, type: 'json' | 'text'): Promise<unknown>;
     put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
 }
 
@@ -15,6 +15,14 @@ export interface Env {
     SEARXNG_API_KEY?: string;
     WIKIPEDIA_LANG?: string;
     SEARCH_CACHE_TTL_SECONDS?: string;
+    /** TTL for the extracted-document KV cache that backs chunked reads (default 3600). */
+    DOCUMENT_CACHE_TTL_SECONDS?: string;
+    /**
+     * Base URL for the Stack Exchange API. Defaults to api.stackexchange.com.
+     * Set it to a proxy that can reach the API when the Worker's egress IP is
+     * blocked (Stack Exchange answers 403/429 to some datacenter ranges).
+     */
+    RESOLVER_STACKEXCHANGE_API?: string;
     ALLOWED_SEARCH_ENGINES?: string;
     DEFAULT_SEARCH_ENGINE?: string;
     JINA_READER_ENABLED?: string;
@@ -55,6 +63,8 @@ export interface RuntimeConfig {
     searxngApiKey?: string;
     wikipediaLang: string;
     searchCacheTtlSeconds: number;
+    documentCacheTtlSeconds: number;
+    stackexchangeApiBase: string;
     allowedEngines: SupportedEngine[];
     defaultEngine: SupportedEngine;
     jinaEnabled: boolean;
@@ -86,6 +96,8 @@ export function readConfig(env: Env): RuntimeConfig {
         searxngApiKey: env.SEARXNG_API_KEY?.trim() || undefined,
         wikipediaLang: env.WIKIPEDIA_LANG?.trim() || 'en',
         searchCacheTtlSeconds: Number(env.SEARCH_CACHE_TTL_SECONDS || 0) || 0,
+        documentCacheTtlSeconds: Number(env.DOCUMENT_CACHE_TTL_SECONDS || 3600) || 3600,
+        stackexchangeApiBase: (env.RESOLVER_STACKEXCHANGE_API?.trim() || 'https://api.stackexchange.com').replace(/\/+$/, ''),
         allowedEngines: allowed.length > 0 ? allowed : [...available],
         defaultEngine,
         jinaEnabled: env.JINA_READER_ENABLED === 'true',

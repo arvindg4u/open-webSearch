@@ -132,15 +132,17 @@ function createServer(env: Env): McpServer {
         {
             title: 'Fetch web content',
             description:
-                'Fetch a public HTTP(S) URL as LLM-friendly Markdown. Handles HTML, PDFs (native extraction), and a site\'s /llms.txt index. Long content is chunked: pass `startIndex` to read the next chunk. A Jina Reader fallback handles JS-heavy/anti-bot pages when enabled.',
+                'Fetch a public HTTP(S) URL as LLM-friendly Markdown. Threads and papers resolve through a per-domain source first (Stack Exchange questions, arXiv abstracts, Wikipedia articles) for complete, well-ordered content; other pages use HTML extraction. Handles PDFs and a site\'s /llms.txt index. Long content is chunked: pass `nextCursor` back as `cursor` to read the next chunk (served from cache, no re-fetch); `fresh: true` bypasses the cache and resolvers.',
             inputSchema: z.object({
                 url: z.string().url(),
                 maxChars: z.number().int().min(1000).max(200000).default(30000),
                 startIndex: z.number().int().min(0).optional(),
+                cursor: z.string().optional(),
                 format: z.enum(['text', 'markdown']).default('markdown'),
                 readability: z.boolean().optional(),
                 jinaFallback: z.boolean().optional(),
-                preferLlmsTxt: z.boolean().optional()
+                preferLlmsTxt: z.boolean().optional(),
+                fresh: z.boolean().optional()
             }),
             annotations: { readOnlyHint: true, openWorldHint: true }
         },
@@ -149,10 +151,12 @@ function createServer(env: Env): McpServer {
                 return textResult(await fetchPage(args.url, env, {
                     maxChars: args.maxChars,
                     startIndex: args.startIndex,
+                    cursor: args.cursor,
                     format: args.format,
                     readability: args.readability,
                     jinaFallback: args.jinaFallback,
-                    preferLlmsTxt: args.preferLlmsTxt
+                    preferLlmsTxt: args.preferLlmsTxt,
+                    fresh: args.fresh
                 }));
             } catch (error) {
                 console.error('[fetchWebContent]', error);

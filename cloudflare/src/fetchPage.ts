@@ -6,6 +6,8 @@ import { readConfig } from './env';
 import { fetchWithTimeout } from './http';
 import { htmlToMarkdown } from './markdown';
 import { fetchViaJinaReader } from './engines/jina';
+import { resolvePageContent, resolverNameFor } from './resolvers';
+import { documentId, loadDocumentMeta, readDocumentText, saveDocument } from './docStore';
 
 const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_DEFAULT_CHARS = 30000;
@@ -21,11 +23,15 @@ const BOT_USER_AGENT = 'open-websearch-cloudflare/0.1 (+https://github.com/Aas-e
 export interface FetchPageOptions {
     maxChars?: number;
     startIndex?: number;
+    /** Cursor from a previous `nextCursor`: continue reading the cached document. */
+    cursor?: string;
     format?: 'text' | 'markdown';
     readability?: boolean;
     jinaFallback?: boolean;
     /** Try the site's /llms.txt index first (default: true for root paths). */
     preferLlmsTxt?: boolean;
+    /** Skip the resolvers and the KV document cache and re-fetch from the network. */
+    fresh?: boolean;
 }
 
 export interface FetchPageResult {
@@ -33,11 +39,15 @@ export interface FetchPageResult {
     finalUrl: string;
     contentType: string;
     title: string;
-    retrievalMethod: 'request' | 'jina-reader' | 'llms-txt';
+    retrievalMethod: 'request' | 'jina-reader' | 'llms-txt' | 'stackexchange-api' | 'arxiv-abs' | 'wikipedia-api' | 'cache';
     truncated: boolean;
     content: string;
+    /** Pass back as `cursor` to read the next chunk (survives KV eviction via re-fetch). */
+    nextCursor?: string;
     nextStartIndex?: number;
     totalChars?: number;
+    /** True when this chunk came from the KV document cache, not a fresh fetch. */
+    cached?: boolean;
     readabilityApplied?: boolean;
     byline?: string;
     excerpt?: string;
@@ -213,14 +223,76 @@ async function tryLlmsTxt(origin: string): Promise<{ content: string; title?: st
  * PDFs are extracted with unpdf; `startIndex` + `maxChars` page through long
  * content.
  */
-export async function fetchPage(
-    url: string,
-    env: Env,
-    options: FetchPageOptions = {}
-): Promise<FetchPageResult> {
+/**
+ * Cursors are `<docId>:<offset>` so a chunk request is stateless on the client:
+ * the doc id names the cached extraction and the offset names the window. A
+ * cursor whose document has aged out of KV falls back to a fresh fetch that
+ * re-extracts and seeks to the same offset, so a cursor never dead-ends.
+ */
+function parseCursor(cursor: string): { id: string; offset: number } | undefined {
+    const match = /^([0-9a-f]{64}):(\d+)$/.exec(cursor);
+    if (!match) {
+        return undefined;
+    }
+    return { id: match[1], offset: Number(match[2]) };
+}
+
+function buildChunk(text: string, startIndex: number, maxChars: number): {
+    content: string;
+    truncated: boolean;
+    endIndex: number;
+    totalChars: number;
+} {
+    const totalChars = text.length;
+    const start = Math.max(0, Math.min(startIndex, totalChars));
+    const endIndex = Math.min(start + maxChars, totalChars);
+    const truncated = endIndex < totalChars;
+    const chunk = text.slice(start, endIndex);
+    const content = truncated
+        ? `${chunk}\n\n[...truncated ${totalChars - endIndex} characters; continue with cursor "${truncated ? '' : ''}" via nextCursor]`
+        : chunk;
+    return { content, truncated, endIndex, totalChars };
+}
+
+/** Extract the text of a page, trying a per-domain resolver first. */
+async function extractDocument(url: string, env: Env, options: FetchPageOptions): Promise<{
+    finalUrl: string;
+    contentType: string;
+    title: string;
+    retrievalMethod: FetchPageResult['retrievalMethod'];
+    extracted: string;
+    readabilityApplied?: boolean;
+    byline?: string;
+    excerpt?: string;
+    siteName?: string;
+    llmsTxt?: boolean;
+    pdf?: boolean;
+    lang?: string;
+    canonicalUrl?: string;
+    variant: string;
+}> {
     const config = readConfig(env);
     const parsed = assertHttpUrl(url);
     const format = options.format ?? 'markdown';
+
+    // 1) Per-domain resolver (threads, papers, wiki bodies) — one clean request.
+    if (!options.fresh) {
+        const resolved = await resolvePageContent(parsed, { stackexchangeApiBase: config.stackexchangeApiBase });
+        if (resolved && resolved.content.trim()) {
+            return {
+                finalUrl: resolved.finalUrl,
+                contentType: resolved.contentType,
+                title: resolved.title,
+                retrievalMethod: resolved.retrievalMethod,
+                extracted: resolved.content,
+                byline: resolved.byline,
+                siteName: resolved.siteName,
+                lang: resolved.lang,
+                canonicalUrl: resolved.canonicalUrl,
+                variant: `${resolverNameFor(parsed) ?? 'resolver'}|${format}`
+            };
+        }
+    }
 
     const requestInit = (userAgent: string): RequestInit => ({
         method: 'GET',
@@ -237,8 +309,6 @@ export async function fetchPage(
         REQUEST_TIMEOUT_MS
     );
 
-    // A browser UA is the better default, but some origins (W3C's test server,
-    // for one) reject it with 403/406 and accept an identifying bot UA.
     if (response.status === 403 || response.status === 406) {
         const retry = await fetchWithSafeRedirects(parsed.toString(), requestInit(BOT_USER_AGENT), REQUEST_TIMEOUT_MS);
         if (retry.response.ok) {
@@ -285,8 +355,6 @@ export async function fetchPage(
 
         const isHtml = contentType.includes('text/html') || /<!doctype html|<html[\s>]|<body[\s>]/i.test(raw.slice(0, 512));
 
-        // Prefer a site's /llms.txt index for root fetches: it is purpose-built
-        // for agents and far cheaper than crawling the page. https://llmstxt.org
         const preferLlms = options.preferLlmsTxt ?? (parsed.pathname === '/' || parsed.pathname === '');
         if (isHtml && preferLlms) {
             const llms = await tryLlmsTxt(parsed.origin);
@@ -304,9 +372,6 @@ export async function fetchPage(
                 lang = document.querySelector('html')?.getAttribute('lang') || undefined;
                 canonicalUrl = document.querySelector('link[rel="canonical"]')?.getAttribute('href') || undefined;
 
-                // Capture the container/body fallback BEFORE Readability runs: it
-                // mutates the parsed document, so reading it afterwards can come back
-                // empty when Readability declines to build an article.
                 const fallbackHtml = pickMainHtml(document);
 
                 let sourceHtml = '';
@@ -346,23 +411,26 @@ export async function fetchPage(
             baseUrl: config.jinaBaseUrl,
             timeoutMs: REQUEST_TIMEOUT_MS
         });
-        extracted = jina.content;
-        title = title || jina.title;
-        return finalize({ url: parsed.toString(), finalUrl, contentType, title, retrievalMethod: 'jina-reader', extracted, options });
+        return {
+            finalUrl,
+            contentType,
+            title: title || jina.title || '',
+            retrievalMethod: 'jina-reader',
+            extracted: jina.content,
+            variant: `jina|${format}`
+        };
     }
 
     if (!extracted.trim()) {
         throw new Error('No readable content was extracted from this URL');
     }
 
-    return finalize({
-        url: parsed.toString(),
+    return {
         finalUrl,
         contentType: contentType || 'unknown',
         title,
         retrievalMethod: llmsTxt ? 'llms-txt' : 'request',
         extracted,
-        options,
         readabilityApplied,
         byline,
         excerpt,
@@ -370,55 +438,129 @@ export async function fetchPage(
         llmsTxt,
         pdf,
         lang,
-        canonicalUrl
-    });
+        canonicalUrl,
+        variant: `${llmsTxt ? 'llms' : isPdf ? 'pdf' : 'readability'}|${format}|${options.readability === false ? 'nor' : 'r'}`
+    };
 }
 
-function finalize(input: {
-    url: string;
-    finalUrl: string;
-    contentType: string;
-    title: string;
-    retrievalMethod: 'request' | 'jina-reader' | 'llms-txt';
-    extracted: string;
-    options: FetchPageOptions;
-    readabilityApplied?: boolean;
-    byline?: string;
-    excerpt?: string;
-    siteName?: string;
-    llmsTxt?: boolean;
-    pdf?: boolean;
-    lang?: string;
-    canonicalUrl?: string;
-}): FetchPageResult {
-    const maxChars = clampMaxChars(input.options.maxChars);
-    const totalChars = input.extracted.length;
-    const startIndex = typeof input.options.startIndex === 'number' && input.options.startIndex > 0
-        ? Math.min(input.options.startIndex, totalChars)
-        : 0;
-    const endIndex = Math.min(startIndex + maxChars, totalChars);
-    const truncated = endIndex < totalChars;
-    const chunk = input.extracted.slice(startIndex, endIndex);
-    const content = truncated
-        ? `${chunk}\n\n[...truncated ${totalChars - endIndex} characters; continue with startIndex=${endIndex}]`
-        : chunk;
+function toResult(
+    doc: Awaited<ReturnType<typeof extractDocument>>,
+    startIndex: number,
+    maxChars: number,
+    id: string,
+    cached: boolean
+): FetchPageResult {
+    const chunk = buildChunk(doc.extracted, startIndex, maxChars);
+    const nextCursor = chunk.truncated ? `${id}:${chunk.endIndex}` : undefined;
+    const content = chunk.truncated
+        ? `${doc.extracted.slice(startIndex, chunk.endIndex)}\n\n[...truncated ${chunk.totalChars - chunk.endIndex} characters; continue with nextCursor]`
+        : doc.extracted.slice(startIndex, chunk.endIndex);
 
     return {
-        url: input.url,
-        finalUrl: input.finalUrl,
-        contentType: input.contentType,
-        title: input.title,
-        retrievalMethod: input.retrievalMethod,
-        truncated,
+        url: doc.finalUrl,
+        finalUrl: doc.finalUrl,
+        contentType: doc.contentType,
+        title: doc.title,
+        retrievalMethod: cached ? 'cache' : doc.retrievalMethod,
+        truncated: chunk.truncated,
         content,
-        ...(truncated ? { nextStartIndex: endIndex, totalChars } : {}),
-        ...(input.readabilityApplied !== undefined ? { readabilityApplied: input.readabilityApplied } : {}),
-        ...(input.byline ? { byline: input.byline } : {}),
-        ...(input.excerpt ? { excerpt: input.excerpt } : {}),
-        ...(input.siteName ? { siteName: input.siteName } : {}),
-        ...(input.llmsTxt ? { llmsTxt: true } : {}),
-        ...(input.pdf ? { pdf: true } : {}),
-        ...(input.lang ? { lang: input.lang } : {}),
-        ...(input.canonicalUrl ? { canonicalUrl: input.canonicalUrl } : {})
+        ...(nextCursor ? { nextCursor } : {}),
+        ...(chunk.truncated ? { nextStartIndex: chunk.endIndex } : {}),
+        ...(chunk.truncated ? { totalChars: chunk.totalChars } : {}),
+        ...(doc.readabilityApplied !== undefined ? { readabilityApplied: doc.readabilityApplied } : {}),
+        ...(doc.byline ? { byline: doc.byline } : {}),
+        ...(doc.excerpt ? { excerpt: doc.excerpt } : {}),
+        ...(doc.siteName ? { siteName: doc.siteName } : {}),
+        ...(doc.llmsTxt ? { llmsTxt: true } : {}),
+        ...(doc.pdf ? { pdf: true } : {}),
+        ...(doc.lang ? { lang: doc.lang } : {}),
+        ...(doc.canonicalUrl ? { canonicalUrl: doc.canonicalUrl } : {}),
+        ...(cached ? { cached: true } : {})
     };
+}
+
+/**
+ * Fetch a public URL and return LLM-friendly content.
+ *
+ * Order: per-domain resolver → HTTP fetch → Readability/Turndown or PDF → Jina.
+ * The extracted text is kept in KV so `nextCursor` continues from cache instead
+ * of re-fetching and re-extracting the page.
+ */
+export async function fetchPage(
+    url: string,
+    env: Env,
+    options: FetchPageOptions = {}
+): Promise<FetchPageResult> {
+    const config = readConfig(env);
+    const parsed = assertHttpUrl(url);
+    const maxChars = clampMaxChars(options.maxChars);
+    const kv = env.CACHE;
+
+    // 1) Continue a previous chunk from KV when possible.
+    const cursor = options.cursor ? parseCursor(options.cursor) : undefined;
+    if (cursor && kv) {
+        const meta = await loadDocumentMeta(kv, cursor.id);
+        if (meta) {
+            const text = await readDocumentText(kv, cursor.id, meta, cursor.offset, maxChars + 1);
+            // Reuse the exact slicing/truncation logic against the stored window.
+            const totalChars = meta.totalChars;
+            const endIndex = Math.min(cursor.offset + maxChars, totalChars);
+            const truncated = endIndex < totalChars;
+            const body = text.slice(0, endIndex - cursor.offset);
+            return {
+                url: meta.url,
+                finalUrl: meta.finalUrl,
+                contentType: meta.contentType,
+                title: meta.title,
+                retrievalMethod: 'cache',
+                truncated,
+                content: truncated
+                    ? `${body}\n\n[...truncated ${totalChars - endIndex} characters; continue with nextCursor]`
+                    : body,
+                ...(truncated ? { nextCursor: `${cursor.id}:${endIndex}` } : {}),
+                ...(truncated ? { nextStartIndex: endIndex, totalChars } : {}),
+                ...(meta.readabilityApplied !== undefined ? { readabilityApplied: meta.readabilityApplied } : {}),
+                ...(meta.byline ? { byline: meta.byline } : {}),
+                ...(meta.excerpt ? { excerpt: meta.excerpt } : {}),
+                ...(meta.siteName ? { siteName: meta.siteName } : {}),
+                ...(meta.llmsTxt ? { llmsTxt: true } : {}),
+                ...(meta.pdf ? { pdf: true } : {}),
+                ...(meta.lang ? { lang: meta.lang } : {}),
+                ...(meta.canonicalUrl ? { canonicalUrl: meta.canonicalUrl } : {}),
+                cached: true
+            };
+        }
+        // The document aged out of KV: fall through and re-extract, then seek to
+        // the requested offset so the cursor still makes progress.
+    }
+
+    // 2) Extract (resolver first, then generic fetch).
+    const doc = await extractDocument(parsed.toString(), env, options);
+    const startIndex = cursor ? cursor.offset : (typeof options.startIndex === 'number' && options.startIndex > 0 ? options.startIndex : 0);
+
+    // 3) Persist the full extraction so the next chunk is a cache hit.
+    const id = await documentId(parsed.toString(), doc.variant);
+    if (kv && !options.fresh) {
+        try {
+            await saveDocument(kv, id, doc.extracted, {
+                url: parsed.toString(),
+                finalUrl: doc.finalUrl,
+                contentType: doc.contentType,
+                title: doc.title,
+                retrievalMethod: doc.retrievalMethod,
+                readabilityApplied: doc.readabilityApplied,
+                byline: doc.byline,
+                excerpt: doc.excerpt,
+                siteName: doc.siteName,
+                llmsTxt: doc.llmsTxt,
+                pdf: doc.pdf,
+                lang: doc.lang,
+                canonicalUrl: doc.canonicalUrl
+            }, config.documentCacheTtlSeconds);
+        } catch {
+            // Caching is best-effort; the response is still correct without it.
+        }
+    }
+
+    return toResult(doc, startIndex, maxChars, id, false);
 }

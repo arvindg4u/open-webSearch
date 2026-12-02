@@ -31,7 +31,7 @@ deployment shape as the `Sink` project (stateless MCP handler, KV, `wrangler.jso
 | `search` | Multi-engine search with topic routing, RRF, reranking, per-domain diversity, and an engine-health + quality report. Exposes SearXNG's `timeRange`/`language`/`safesearch`, returns instant `answers` (currency, averages, hashes) and model-facing `notices` when an upstream engine is rate-limited. |
 | `list_engines` | Discover the real categories, upstream engines, and language codes the instance serves (from SearXNG `/config`), plus the valid `engines` argument values. Call before a filtered search — SearXNG silently ignores unknown names. |
 | `searchAndFetch` | Search, then fetch the top results as Markdown under a total character budget. Returns ranked, cited evidence. |
-| `fetchWebContent` | Fetch one URL as Markdown. Handles HTML, **PDFs** (native extraction), and a site's **`/llms.txt`** index; content-negotiates `Accept: text/markdown`; chunked via `startIndex`. |
+| `fetchWebContent` | Fetch one URL as Markdown. **Per-domain resolvers** return complete threads/papers first (Stack Exchange Q&A via API, arXiv abstracts, Wikipedia articles); other pages use HTML extraction. Handles **PDFs** and a site's **`/llms.txt`** index, content-negotiates `Accept: text/markdown`, and is **chunked via a KV-backed cursor** (`nextCursor` → `cursor`, served from cache). |
 
 ## Free engines
 
@@ -136,6 +136,8 @@ npm run typecheck
 | `SEARXNG_URL` | _(unset)_ | Public SearXNG base URL; enables the `searxng` engine |
 | `SEARXNG_API_KEY` | _(unset)_ | Bearer token the Worker sends to a SearXNG behind an auth proxy |
 | `WIKIPEDIA_LANG` | `en` | Wikipedia language subdomain |
+| `RESOLVER_STACKEXCHANGE_API` | `https://api.stackexchange.com` | Base URL for the Stack Exchange resolver. Point it at a proxy when the Worker's egress IP is blocked (SE answers 403/429 to some datacenter ranges). |
+| `DOCUMENT_CACHE_TTL_SECONDS` | `3600` | TTL for the extracted-document KV cache that backs chunked reads |
 | `SEARCH_CACHE_TTL_SECONDS` | `300` | KV cache TTL; `0` disables |
 | `ALLOWED_SEARCH_ENGINES` | all available | Comma-separated allowlist |
 | `DEFAULT_SEARCH_ENGINE` | `bing` | Fallback when a request names no usable engine |
@@ -143,6 +145,18 @@ npm run typecheck
 | `JINA_API_KEY` | _(unset)_ | Optional Jina key (higher rate limit) |
 | `JINA_READER_BASE_URL` | `https://r.jina.ai` | Reader base URL override |
 | `MCP_AUTH_TOKEN` | _(unset)_ | Bearer token required on `/mcp` when set |
+
+## Per-domain resolvers
+
+`fetchWebContent` returns a thread or paper in one call when it recognizes one:
+
+| URL | Source | Why |
+| --- | --- | --- |
+| Stack Exchange question | `api.stackexchange.com` | Every answer, accepted-first then by score. Not reachable from some datacenter egress (SE answers 403/429); set `RESOLVER_STACKEXCHANGE_API` to a proxy to enable it. |
+| `arxiv.org/abs/...` | page `citation_*` meta tags | Full title/abstract/authors without the PDF. |
+| `*.wikipedia.org/wiki/...` | MediaWiki `prop=extracts` | Clean article body, no page chrome. |
+
+Anything else falls through to the normal HTML extraction, so a resolver can only add fidelity, never subtract it.
 
 ## The one real limitation: free general web
 

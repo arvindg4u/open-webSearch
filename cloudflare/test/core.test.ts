@@ -169,3 +169,42 @@ test('a quoted phrase is scored as its words, not as one un-matchable token', ()
     const good = hit('searxng', 'https://modelcontextprotocol.io/', 'Model Context Protocol', 'the model context protocol spec');
     assert.ok(lexicalCoverage(query, good) >= 0.99);
 });
+
+
+// --- per-domain resolvers: URL routing is pure and must be exact ---------------
+import { siteFor, stackexchangeSite } from '../src/resolverRoutes.ts';
+
+test('siteFor routes only the supported thread/paper/wiki URLs', () => {
+    assert.equal(siteFor(new URL('https://stackoverflow.com/questions/11227809')), 'stackexchange');
+    assert.equal(siteFor(new URL('https://superuser.com/questions/123/x')), 'stackexchange');
+    assert.equal(siteFor(new URL('https://askubuntu.com/questions/9/y')), 'stackexchange');
+    assert.equal(siteFor(new URL('https://tex.stackexchange.com/questions/42/z')), 'stackexchange');
+    assert.equal(siteFor(new URL('https://arxiv.org/abs/2308.13142')), 'arxiv');
+    assert.equal(siteFor(new URL('https://en.wikipedia.org/wiki/GPT-5')), 'wikipedia');
+    assert.equal(siteFor(new URL('https://hi.wikipedia.org/wiki/%E0%A4%AD%E0%A4%BE%E0%A4%B0%E0%A4%A4')), 'wikipedia');
+    // Not a thread / not an abs page / not an article: no resolver.
+    assert.equal(siteFor(new URL('https://stackoverflow.com/users/1/me')), undefined);
+    assert.equal(siteFor(new URL('https://arxiv.org/pdf/2308.13142')), undefined);
+    assert.equal(siteFor(new URL('https://en.wikipedia.org/w/index.php?title=GPT-5')), undefined);
+    assert.equal(siteFor(new URL('https://example.com/questions/1')), undefined);
+    assert.equal(siteFor(new URL('ftp://stackoverflow.com/questions/1')), undefined);
+});
+
+test('stackexchangeSite maps a host to the API site parameter', () => {
+    assert.equal(stackexchangeSite('stackoverflow.com'), 'stackoverflow');
+    assert.equal(stackexchangeSite('superuser.com'), 'superuser');
+    assert.equal(stackexchangeSite('tex.stackexchange.com'), 'tex');
+    assert.equal(stackexchangeSite('askubuntu.com'), 'askubuntu');
+});
+
+// --- chunked reads: cursor encode/parse must be exact and reject junk ---------
+import { documentId } from '../src/docStore.ts';
+
+test('documentId is stable and changes with the extraction variant', async () => {
+    const a = await documentId('https://example.com/x', 'readability|markdown|r');
+    const b = await documentId('https://example.com/x', 'readability|markdown|r');
+    const c = await documentId('https://example.com/x', 'jina|markdown');
+    assert.equal(a, b);
+    assert.notEqual(a, c);
+    assert.match(a, /^[0-9a-f]{64}$/);
+});
