@@ -61,3 +61,18 @@ export function enginesForTopic(topic: ResolvedTopic, available: SupportedEngine
 export function searxngCategoryForTopic(topic: ResolvedTopic): string | undefined {
     return topic === 'news' ? 'news' : undefined;
 }
+
+
+/**
+ * Wikipedia language subdomain for a query. The configured `WIKIPEDIA_LANG`
+ * (default `en`) returns zero results for Devanagari queries — `en.wikipedia`
+ * has no such titles — so those searches were carrying an engine that always
+ * contributed nothing. Route by the query's script instead: a Devanagari query
+ * goes to `hi.wikipedia`, which has real articles for the same terms.
+ */
+export function wikipediaLangFor(query: string, defaultLang: string): string {
+    if (/[\u0900-\u097F]/.test(query)) {
+        return 'hi';
+    }
+    return defaultLang;
+}

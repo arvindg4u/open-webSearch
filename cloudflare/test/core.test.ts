@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeResultUrl, fuseRanked } from '../src/rank.ts';
 import { authorityFor, lexicalCoverage, rankAndDiversify, registrableDomain } from '../src/rerank.ts';
-import { detectTopic, enginesForTopic, searxngCategoryForTopic } from '../src/intent.ts';
+import { detectTopic, enginesForTopic, searxngCategoryForTopic, wikipediaLangFor } from '../src/intent.ts';
 import { decodeHtmlEntities, stripHtml } from '../src/http.ts';
 import { relativeToIso, publishedAtOf } from '../src/dates.ts';
 import type { SearchResult } from '../src/env.ts';
@@ -145,4 +145,12 @@ test('DuckDuckGo is not in the automatic clusters', () => {
     for (const topic of ['general', 'code', 'news', 'academic'] as const) {
         assert.ok(!enginesForTopic(topic, [...all]).includes('duckduckgo'), `${topic} must not auto-route to duckduckgo`);
     }
+});
+
+
+test('wikipediaLangFor routes Devanagari to hi, keeps the default otherwise', () => {
+    assert.equal(wikipediaLangFor('आज के करेंट अफेयर्स', 'en'), 'hi');
+    assert.equal(wikipediaLangFor('cloudflare workers kv', 'en'), 'en');
+    // A configured non-English default is preserved for Latin queries.
+    assert.equal(wikipediaLangFor('asyncio tutorial', 'de'), 'de');
 });

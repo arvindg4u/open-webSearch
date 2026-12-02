@@ -5,7 +5,7 @@ import { fuseRanked } from './rank';
 import type { RankedResult } from './rerank';
 import { rankAndDiversify, registrableDomain } from './rerank';
 import type { ResolvedTopic } from './intent';
-import { detectTopic, enginesForTopic, searxngCategoryForTopic } from './intent';
+import { detectTopic, enginesForTopic, searxngCategoryForTopic, wikipediaLangFor } from './intent';
 import { CircuitBreaker } from './circuit';
 import { searchDuckDuckGo } from './engines/duckduckgo';
 import { searchBing } from './engines/bing';
@@ -124,7 +124,7 @@ async function runEngine(engine: SupportedEngine, query: string, limit: number, 
         case 'bing':
             return searchBing(query, limit);
         case 'wikipedia':
-            return searchWikipedia(query, limit, { lang: readConfig(env).wikipediaLang });
+            return searchWikipedia(query, limit, { lang: wikipediaLangFor(query, readConfig(env).wikipediaLang) });
         case 'searxng':
             return searchSearxng(query, limit, {
                 baseUrl: readConfig(env).searxngUrl || '',
