@@ -1,8 +1,6 @@
-import { parseHTML } from 'linkedom';
 import { htmlToMarkdown } from './markdown';
 import { fetchJson, fetchWithTimeout, stripHtml } from './http';
 import { siteFor, stackexchangeSite } from './resolverRoutes';
-import type { ResolverSite } from './resolverRoutes';
 
 /**
  * Per-domain resolvers run before generic HTML extraction.

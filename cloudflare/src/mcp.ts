@@ -6,6 +6,7 @@ import { fetchPage } from './fetchPage';
 import { runSearch } from './search';
 import { searchAndFetch } from './evidence';
 import { getSearchCapabilities } from './capabilities';
+import { purgeCache } from './cacheApi';
 
 const VERSION = '0.1.0';
 const TOPICS = ['auto', 'general', 'code', 'news', 'academic'] as const;
@@ -85,6 +86,25 @@ function createServer(env: Env): McpServer {
                 return textResult(await getSearchCapabilities(env));
             } catch (error) {
                 return { content: [{ type: 'text', text: errorText('list_engines', error) }], isError: true };
+            }
+        }
+    );
+
+    server.registerTool(
+        'unload_cache',
+        {
+            title: 'Unload cache',
+            description:
+                'Drop every cached search result, fetched document, and capability listing at once by rotating the cache generation. Use after changing upstream data or to free cache space; the next calls simply re-fetch. This never touches durable data. The cache is best-effort and lives in whichever Cloudflare location served the request, so the drop may not be visible everywhere instantly.',
+            inputSchema: z.object({}),
+            annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+        },
+        async (): Promise<CallToolResult> => {
+            try {
+                const generation = await purgeCache();
+                return textResult({ unloaded: true, generation, note: 'Cached search/document/capability entries are unreachable now; they expire on their own TTL.' });
+            } catch (error) {
+                return { content: [{ type: 'text', text: errorText('unload_cache', error) }], isError: true };
             }
         }
     );

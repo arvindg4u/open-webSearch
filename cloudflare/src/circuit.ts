@@ -1,71 +1,53 @@
-import type { KvNamespace } from './env';
-
 interface CircuitState {
     failures: number;
     openUntil: number;
 }
 
 /**
- * Per-engine circuit breaker backed by KV. After `threshold` consecutive
- * failures an engine is skipped for `cooldownSeconds`, which stops a single
- * rate-limited upstream (GitHub 10/min, Stack Exchange 300/day, ...) from
- * slowing every request. State is best-effort: KV is eventually consistent.
+ * Per-engine circuit breaker, held in module memory.
+ *
+ * It previously used KV, which wrote on EVERY successful call — 3-5 writes per
+ * search against KV's ~1,000 writes/day free tier. That is the wrong tool: a
+ * breaker is ephemeral, best-effort health state, not durable data. An isolate
+ * normally serves many requests, so an in-memory breaker still saves the upstream
+ * from a rate-limited engine for the duration of the isolate; the worst case on a
+ * cold isolate is one set of probing requests, which the engine timeout covers.
  */
+const state = new Map<string, CircuitState>();
+
 export class CircuitBreaker {
-    constructor(
-        private readonly kv: KvNamespace | undefined,
-        private readonly threshold = 3,
-        private readonly cooldownSeconds = 60
-    ) {}
+    private readonly threshold: number;
+    private readonly cooldownSeconds: number;
 
-    private key(engine: string): string {
-        return `circuit:${engine}`;
+    // Plain fields, not TypeScript parameter properties: Node's strip-only TS
+    // loader (used by `node --test`) rejects parameter properties.
+    constructor(threshold = 3, cooldownSeconds = 60) {
+        this.threshold = threshold;
+        this.cooldownSeconds = cooldownSeconds;
     }
 
-    async isOpen(engine: string): Promise<boolean> {
-        if (!this.kv) {
-            return false;
-        }
-        try {
-            const state = (await this.kv.get(this.key(engine), 'json')) as CircuitState | null;
-            return Boolean(state && state.openUntil > Date.now());
-        } catch {
-            return false;
-        }
+    isOpen(engine: string): boolean {
+        const entry = state.get(engine);
+        return Boolean(entry && entry.openUntil > Date.now());
     }
 
-    async recordSuccess(engine: string): Promise<void> {
-        if (!this.kv) {
-            return;
-        }
-        try {
-            await this.kv.put(
-                this.key(engine),
-                JSON.stringify({ failures: 0, openUntil: 0 } satisfies CircuitState),
-                { expirationTtl: 3600 }
-            );
-        } catch {
-            // Best-effort only.
+    recordSuccess(engine: string): void {
+        // Only touch the map when there is something to clear, so a healthy
+        // engine does no work at all.
+        if (state.has(engine)) {
+            state.delete(engine);
         }
     }
 
-    async recordFailure(engine: string): Promise<void> {
-        if (!this.kv) {
-            return;
-        }
-        try {
-            const previous = (await this.kv.get(this.key(engine), 'json')) as CircuitState | null;
-            const failures = (previous?.failures ?? 0) + 1;
-            const openUntil = failures >= this.threshold
-                ? Date.now() + this.cooldownSeconds * 1000
-                : 0;
-            await this.kv.put(
-                this.key(engine),
-                JSON.stringify({ failures, openUntil } satisfies CircuitState),
-                { expirationTtl: Math.max(60, this.cooldownSeconds) }
-            );
-        } catch {
-            // Best-effort only.
-        }
+    recordFailure(engine: string): void {
+        const previous = state.get(engine);
+        const failures = (previous?.failures ?? 0) + 1;
+        const openUntil = failures >= this.threshold ? Date.now() + this.cooldownSeconds * 1000 : 0;
+        state.set(engine, { failures, openUntil });
+    }
+
+    /** Test seam: drop all breaker state. */
+    static reset(): void {
+        state.clear();
     }
 }

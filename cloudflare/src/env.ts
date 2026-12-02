@@ -1,16 +1,5 @@
-/**
- * Minimal Workers KV surface this server uses. Declared locally so the package
- * does not depend on `@cloudflare/workers-types` for a type-only concern; the
- * binding is supplied by `wrangler.jsonc`.
- */
-export interface KvNamespace {
-    get(key: string, type: 'json' | 'text'): Promise<unknown>;
-    put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
-}
-
 /** Bindings and variables available to the Worker (see wrangler.jsonc + .env.example). */
 export interface Env {
-    CACHE?: KvNamespace;
     SEARXNG_URL?: string;
     SEARXNG_API_KEY?: string;
     WIKIPEDIA_LANG?: string;

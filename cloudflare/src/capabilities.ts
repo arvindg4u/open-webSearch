@@ -1,6 +1,7 @@
 import type { Env } from './env';
 import { readConfig, SUPPORTED_ENGINES } from './env';
 import { fetchJson } from './http';
+import { cacheGetJson, cachePutJson } from './cacheApi';
 
 const USER_AGENT = 'open-websearch-cloudflare/0.1 (+https://github.com/Aas-ee/open-webSearch)';
 
@@ -33,8 +34,6 @@ export interface SearchCapabilities {
     note?: string;
 }
 
-const CONFIG_CACHE_PREFIX = 'searxng:config:';
-
 /**
  * Discover what a filtered search can actually use. Agents routinely invent
  * engine or category names (SearXNG silently ignores unknown ones), so exposing
@@ -56,16 +55,9 @@ export async function getSearchCapabilities(env: Env): Promise<SearchCapabilitie
         return fallback;
     }
 
-    const cacheKey = `${CONFIG_CACHE_PREFIX}${base}`;
-    if (env.CACHE) {
-        try {
-            const cached = await env.CACHE.get(cacheKey, 'json');
-            if (cached) {
-                return cached as SearchCapabilities;
-            }
-        } catch {
-            // A cache miss or failure just falls through to a live fetch.
-        }
+    const cached = await cacheGetJson<SearchCapabilities>('searxng-config', base);
+    if (cached) {
+        return cached;
     }
 
     const url = `${base.replace(/\/+$/, '')}/config`;
@@ -98,13 +90,7 @@ export async function getSearchCapabilities(env: Env): Promise<SearchCapabilitie
             fromSearxng: true
         };
 
-        if (env.CACHE) {
-            try {
-                await env.CACHE.put(cacheKey, JSON.stringify(result), { expirationTtl: 300 });
-            } catch {
-                // Best effort; discovery still succeeds without caching.
-            }
-        }
+        await cachePutJson('searxng-config', base, result, 300);
         return result;
     } catch (error) {
         return {

@@ -2,7 +2,7 @@
 
 An edge deployment of `open-websearch`: a keyless **web search + page fetch**
 MCP server that runs entirely on Cloudflare Workers, following the same
-deployment shape as the `Sink` project (stateless MCP handler, KV, `wrangler.jsonc`).
+deployment shape as the `Sink` project (stateless MCP handler, `wrangler.jsonc`).
 
 > The Node MCP server at the repository root is the primary, full-featured build.
 > This Worker is the edge variant. It drops Node-only engines (Playwright, native
@@ -31,7 +31,7 @@ deployment shape as the `Sink` project (stateless MCP handler, KV, `wrangler.jso
 | `search` | Multi-engine search with topic routing, RRF, reranking, per-domain diversity, and an engine-health + quality report. Exposes SearXNG's `timeRange`/`language`/`safesearch`, returns instant `answers` (currency, averages, hashes) and model-facing `notices` when an upstream engine is rate-limited. |
 | `list_engines` | Discover the real categories, upstream engines, and language codes the instance serves (from SearXNG `/config`), plus the valid `engines` argument values. Call before a filtered search — SearXNG silently ignores unknown names. |
 | `searchAndFetch` | Search, then fetch the top results as Markdown under a total character budget. Returns ranked, cited evidence. |
-| `fetchWebContent` | Fetch one URL as Markdown. **Per-domain resolvers** return complete threads/papers first (Stack Exchange Q&A via API, arXiv abstracts, Wikipedia articles); other pages use HTML extraction. Handles **PDFs** and a site's **`/llms.txt`** index, content-negotiates `Accept: text/markdown`, and is **chunked via a KV-backed cursor** (`nextCursor` → `cursor`, served from cache). |
+| `fetchWebContent` | Fetch one URL as Markdown. **Per-domain resolvers** return complete threads/papers first (Stack Exchange Q&A via API, arXiv abstracts, Wikipedia articles); other pages use HTML extraction. Handles **PDFs** and a site's **`/llms.txt`** index, content-negotiates `Accept: text/markdown`, and is **chunked via a cache-backed cursor** (`nextCursor` → `cursor`, served from cache). |
 
 ## Free engines
 
@@ -89,9 +89,11 @@ Override with `topic` or an explicit `engines` list.
 
 ## Reliability
 
-- **Circuit breaker** per engine in KV: after 3 failures it is skipped for 60 s.
+- **Circuit breaker** per engine (in-memory): after 3 failures it is skipped for 60 s.
+- **Hot caches live in the Cache API, not KV.** KV's free tier allows ~1,000 writes/day and a
+  per-request cache exhausts that in a day; the Cache API has no per-operation limit.
 - **Retries** with jitter for transient failures.
-- **KV cache** for repeated searches (min TTL 60 s).
+- **Cache API** for repeated searches (min TTL 60 s). Entries are best-effort and per-location.
 
 ## Deploy
 
@@ -99,7 +101,6 @@ Override with `topic` or an explicit `engines` list.
 cd cloudflare
 npm install
 
-npx wrangler kv namespace create CACHE   # paste the id into wrangler.jsonc
 npx wrangler secret put MCP_AUTH_TOKEN    # recommended
 npm run deploy
 ```
@@ -137,8 +138,8 @@ npm run typecheck
 | `SEARXNG_API_KEY` | _(unset)_ | Bearer token the Worker sends to a SearXNG behind an auth proxy |
 | `WIKIPEDIA_LANG` | `en` | Wikipedia language subdomain |
 | `RESOLVER_STACKEXCHANGE_API` | `https://api.stackexchange.com` | Base URL for the Stack Exchange resolver. Point it at a proxy when the Worker's egress IP is blocked (SE answers 403/429 to some datacenter ranges). |
-| `DOCUMENT_CACHE_TTL_SECONDS` | `3600` | TTL for the extracted-document KV cache that backs chunked reads |
-| `SEARCH_CACHE_TTL_SECONDS` | `300` | KV cache TTL; `0` disables |
+| `DOCUMENT_CACHE_TTL_SECONDS` | `3600` | TTL for the extracted-document cache that backs chunked reads |
+| `SEARCH_CACHE_TTL_SECONDS` | `300` | Search cache TTL; `0` disables |
 | `ALLOWED_SEARCH_ENGINES` | all available | Comma-separated allowlist |
 | `DEFAULT_SEARCH_ENGINE` | `bing` | Fallback when a request names no usable engine |
 | `JINA_READER_ENABLED` | `false` | Enable the Jina Reader fallback |
@@ -157,6 +158,17 @@ npm run typecheck
 | `*.wikipedia.org/wiki/...` | MediaWiki `prop=extracts` | Clean article body, no page chrome. |
 
 Anything else falls through to the normal HTML extraction, so a resolver can only add fidelity, never subtract it.
+
+## Cache and chunked reads
+
+Hot caches (search results, fetched documents, engine capabilities) use the **Cache API**, not KV:
+KV's free tier allows only ~1,000 writes/day, which a per-request cache exhausts in a day. The Cache
+API has no per-operation limit, so this Worker makes **no KV writes at all**.
+
+`fetchWebContent` caches the extracted text and returns `nextCursor`; passing it back reads the next
+window. The cache is **best-effort and per Cloudflare location**, so a cursor served from another
+location re-fetches and continues from the same offset rather than failing. `unload_cache` rotates
+the cache generation to drop every entry at once.
 
 ## The one real limitation: free general web
 
@@ -206,8 +218,8 @@ src/
   rerank.ts       relevance + coverage + authority + freshness + diversity
   intent.ts       topic detection and engine clusters
   rank.ts         RRF fusion + URL normalisation
-  circuit.ts      KV-backed per-engine circuit breaker
-  cache.ts        KV-backed TTL cache
+  circuit.ts      in-memory per-engine circuit breaker
+  cacheApi.ts     Cache API hot cache + generation purge + chunked document store
   fetchPage.ts    SSRF guard, Readability/PDF/llms.txt, Markdown, chunking
   markdown.ts     linkedom + Turndown (table-safe)
   http.ts         fetch helpers, entity decoding

@@ -198,7 +198,7 @@ test('stackexchangeSite maps a host to the API site parameter', () => {
 });
 
 // --- chunked reads: cursor encode/parse must be exact and reject junk ---------
-import { documentId } from '../src/docStore.ts';
+import { documentId, splitUtf16 } from '../src/docChunk.ts';
 
 test('documentId is stable and changes with the extraction variant', async () => {
     const a = await documentId('https://example.com/x', 'readability|markdown|r');
@@ -207,4 +207,31 @@ test('documentId is stable and changes with the extraction variant', async () =>
     assert.equal(a, b);
     assert.notEqual(a, c);
     assert.match(a, /^[0-9a-f]{64}$/);
+});
+
+test('splitUtf16 never cuts a surrogate pair', () => {
+    const text = 'a\u{1F600}b\u{1F600}c'; // emoji are surrogate pairs
+    const parts = splitUtf16(text, 2);
+    for (const part of parts) {
+        // A lone surrogate would make encodeURIComponent throw.
+        assert.doesNotThrow(() => encodeURIComponent(part));
+    }
+    assert.equal(parts.join(''), text);
+});
+
+
+// --- circuit breaker is in-memory now (KV writes were exhausting the free tier)
+import { CircuitBreaker } from '../src/circuit.ts';
+
+test('circuit breaker opens after the threshold and resets on success', () => {
+    CircuitBreaker.reset();
+    const breaker = new CircuitBreaker(3, 60);
+    assert.equal(breaker.isOpen('bing'), false);
+    breaker.recordFailure('bing');
+    breaker.recordFailure('bing');
+    assert.equal(breaker.isOpen('bing'), false, 'still closed below the threshold');
+    breaker.recordFailure('bing');
+    assert.equal(breaker.isOpen('bing'), true, 'open at the threshold');
+    breaker.recordSuccess('bing');
+    assert.equal(breaker.isOpen('bing'), false, 'a success closes it again');
 });

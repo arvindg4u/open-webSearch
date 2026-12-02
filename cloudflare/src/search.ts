@@ -1,6 +1,6 @@
 import type { Env, SearchResult, SupportedEngine, Topic } from './env';
 import { readConfig, SUPPORTED_ENGINES } from './env';
-import { KvTtlCache, buildCacheKey } from './cache';
+import { buildCacheKey, cacheGetJson, cachePutJson } from './cacheApi';
 import { fuseRanked } from './rank';
 import type { RankedResult } from './rerank';
 import { rankAndDiversify, registrableDomain } from './rerank';
@@ -209,10 +209,9 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
     const maxPerDomain = Math.max(1, Math.min(10, input.maxPerDomain ?? 2));
     const { engines, topic } = resolveTargets(env, input);
 
-    const cache = new KvTtlCache<SearchOutput>(env.CACHE);
     const cacheKey = buildCacheKey({ q: query, engines: engines.join(','), limit, maxPerDomain, tr: input.timeRange ?? '', lang: input.language ?? '', safe: input.safesearch ?? '' });
     if (config.searchCacheTtlSeconds > 0) {
-        const cached = await cache.get(cacheKey);
+        const cached = await cacheGetJson<SearchOutput>('search', cacheKey);
         if (cached) {
             return { ...cached, cached: true };
         }
@@ -231,13 +230,13 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
     let otherIndex = 0;
     const limits = engines.map((engine) => (engine === 'searxng' ? searxngLimit : otherLimits[otherIndex++]));
     const searxngCategories = searxngCategoryForTopic(topic);
-    const breaker = new CircuitBreaker(env.CACHE, 3, 60);
+    const breaker = new CircuitBreaker(3, 60);
 
     const outcomes = await Promise.all(
         engines.map(async (engine, index): Promise<EngineStat & { results: SearchResult[]; extras?: SearxngExtras }> => {
             const startedAt = Date.now();
 
-            if (await breaker.isOpen(engine)) {
+            if (breaker.isOpen(engine)) {
                 return {
                     engine,
                     ok: false,
@@ -256,10 +255,10 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
                     language: input.language,
                     safesearch: input.safesearch
                 }));
-                await breaker.recordSuccess(engine);
+                breaker.recordSuccess(engine);
                 return { engine, ok: true, resultCount: run.results.length, durationMs: Date.now() - startedAt, results: run.results, extras: run.extras };
             } catch (error) {
-                await breaker.recordFailure(engine);
+                breaker.recordFailure(engine);
                 return {
                     engine,
                     ok: false,
@@ -350,7 +349,7 @@ export async function runSearch(env: Env, input: SearchInput): Promise<SearchOut
     };
 
     if (config.searchCacheTtlSeconds > 0) {
-        await cache.set(cacheKey, output, config.searchCacheTtlSeconds);
+        await cachePutJson('search', cacheKey, output, config.searchCacheTtlSeconds);
     }
 
     return output;

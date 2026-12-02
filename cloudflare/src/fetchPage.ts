@@ -7,7 +7,8 @@ import { fetchWithTimeout } from './http';
 import { htmlToMarkdown } from './markdown';
 import { fetchViaJinaReader } from './engines/jina';
 import { resolvePageContent, resolverNameFor } from './resolvers';
-import { documentId, loadDocumentMeta, readDocumentText, saveDocument } from './docStore';
+import { loadDocumentMeta, readDocumentText, saveDocument } from './docStore';
+import { documentId } from './docChunk';
 
 const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_DEFAULT_CHARS = 30000;
@@ -30,7 +31,7 @@ export interface FetchPageOptions {
     jinaFallback?: boolean;
     /** Try the site's /llms.txt index first (default: true for root paths). */
     preferLlmsTxt?: boolean;
-    /** Skip the resolvers and the KV document cache and re-fetch from the network. */
+    /** Skip the resolvers and the document cache and re-fetch from the network. */
     fresh?: boolean;
 }
 
@@ -42,11 +43,11 @@ export interface FetchPageResult {
     retrievalMethod: 'request' | 'jina-reader' | 'llms-txt' | 'stackexchange-api' | 'arxiv-abs' | 'wikipedia-api' | 'cache';
     truncated: boolean;
     content: string;
-    /** Pass back as `cursor` to read the next chunk (survives KV eviction via re-fetch). */
+    /** Pass back as `cursor` to read the next chunk (re-fetches if the cache is cold). */
     nextCursor?: string;
     nextStartIndex?: number;
     totalChars?: number;
-    /** True when this chunk came from the KV document cache, not a fresh fetch. */
+    /** True when this chunk came from the document cache, not a fresh fetch. */
     cached?: boolean;
     readabilityApplied?: boolean;
     byline?: string;
@@ -226,7 +227,7 @@ async function tryLlmsTxt(origin: string): Promise<{ content: string; title?: st
 /**
  * Cursors are `<docId>:<offset>` so a chunk request is stateless on the client:
  * the doc id names the cached extraction and the offset names the window. A
- * cursor whose document has aged out of KV falls back to a fresh fetch that
+ * cursor whose document has aged out of the cache falls back to a fresh fetch that
  * re-extracts and seeks to the same offset, so a cursor never dead-ends.
  */
 function parseCursor(cursor: string): { id: string; offset: number } | undefined {
@@ -483,7 +484,7 @@ function toResult(
  * Fetch a public URL and return LLM-friendly content.
  *
  * Order: per-domain resolver → HTTP fetch → Readability/Turndown or PDF → Jina.
- * The extracted text is kept in KV so `nextCursor` continues from cache instead
+ * The extracted text is kept in the cache so `nextCursor` continues from it instead
  * of re-fetching and re-extracting the page.
  */
 export async function fetchPage(
@@ -494,55 +495,67 @@ export async function fetchPage(
     const config = readConfig(env);
     const parsed = assertHttpUrl(url);
     const maxChars = clampMaxChars(options.maxChars);
-    const kv = env.CACHE;
 
-    // 1) Continue a previous chunk from KV when possible.
-    const cursor = options.cursor ? parseCursor(options.cursor) : undefined;
-    if (cursor && kv) {
-        const meta = await loadDocumentMeta(kv, cursor.id);
-        if (meta) {
-            const text = await readDocumentText(kv, cursor.id, meta, cursor.offset, maxChars + 1);
-            // Reuse the exact slicing/truncation logic against the stored window.
-            const totalChars = meta.totalChars;
-            const endIndex = Math.min(cursor.offset + maxChars, totalChars);
-            const truncated = endIndex < totalChars;
-            const body = text.slice(0, endIndex - cursor.offset);
-            return {
-                url: meta.url,
-                finalUrl: meta.finalUrl,
-                contentType: meta.contentType,
-                title: meta.title,
-                retrievalMethod: 'cache',
-                truncated,
-                content: truncated
-                    ? `${body}\n\n[...truncated ${totalChars - endIndex} characters; continue with nextCursor]`
-                    : body,
-                ...(truncated ? { nextCursor: `${cursor.id}:${endIndex}` } : {}),
-                ...(truncated ? { nextStartIndex: endIndex, totalChars } : {}),
-                ...(meta.readabilityApplied !== undefined ? { readabilityApplied: meta.readabilityApplied } : {}),
-                ...(meta.byline ? { byline: meta.byline } : {}),
-                ...(meta.excerpt ? { excerpt: meta.excerpt } : {}),
-                ...(meta.siteName ? { siteName: meta.siteName } : {}),
-                ...(meta.llmsTxt ? { llmsTxt: true } : {}),
-                ...(meta.pdf ? { pdf: true } : {}),
-                ...(meta.lang ? { lang: meta.lang } : {}),
-                ...(meta.canonicalUrl ? { canonicalUrl: meta.canonicalUrl } : {}),
-                cached: true
-            };
+    // 1) Continue a previous chunk from the cache when possible.
+    let cursor: { id: string; offset: number } | undefined = options.cursor ? parseCursor(options.cursor) : undefined;
+    // Where to resume if the cache cannot serve this window (captured before the
+    // block may clear `cursor`).
+    const cursorStart = cursor?.offset;
+    if (cursor) {
+        const meta = await loadDocumentMeta(cursor.id);
+        if (meta && cursor.offset < meta.totalChars) {
+            const text = await readDocumentText(cursor.id, meta, cursor.offset, maxChars + 1);
+            // The metadata is visible but its chunks are not: the Cache API is
+            // per-colo, so an entry written in one colo is invisible in another.
+            // Treat an empty window as a miss and fall through to a real fetch
+            // rather than returning nothing.
+            if (text.length === 0) {
+                cursor = undefined;
+            } else {
+                const totalChars = meta.totalChars;
+                const endIndex = Math.min(cursor.offset + maxChars, totalChars);
+                const truncated = endIndex < totalChars;
+                const body = text.slice(0, endIndex - cursor.offset);
+                return {
+                    url: meta.url,
+                    finalUrl: meta.finalUrl,
+                    contentType: meta.contentType,
+                    title: meta.title,
+                    retrievalMethod: 'cache',
+                    truncated,
+                    content: truncated
+                        ? `${body}\n\n[...truncated ${totalChars - endIndex} characters; continue with nextCursor]`
+                        : body,
+                    ...(truncated ? { nextCursor: `${cursor.id}:${endIndex}` } : {}),
+                    ...(truncated ? { nextStartIndex: endIndex, totalChars } : {}),
+                    ...(meta.readabilityApplied !== undefined ? { readabilityApplied: meta.readabilityApplied } : {}),
+                    ...(meta.byline ? { byline: meta.byline } : {}),
+                    ...(meta.excerpt ? { excerpt: meta.excerpt } : {}),
+                    ...(meta.siteName ? { siteName: meta.siteName } : {}),
+                    ...(meta.llmsTxt ? { llmsTxt: true } : {}),
+                    ...(meta.pdf ? { pdf: true } : {}),
+                    ...(meta.lang ? { lang: meta.lang } : {}),
+                    ...(meta.canonicalUrl ? { canonicalUrl: meta.canonicalUrl } : {}),
+                    cached: true
+                };
+            }
+        } else {
+            // Metadata is gone too (TTL or another colo): re-extract and seek, so a
+            // cursor never dead-ends even when the cache is cold.
+            cursor = undefined;
         }
-        // The document aged out of KV: fall through and re-extract, then seek to
-        // the requested offset so the cursor still makes progress.
     }
 
     // 2) Extract (resolver first, then generic fetch).
     const doc = await extractDocument(parsed.toString(), env, options);
-    const startIndex = cursor ? cursor.offset : (typeof options.startIndex === 'number' && options.startIndex > 0 ? options.startIndex : 0);
+    const requestedStart = typeof options.startIndex === 'number' && options.startIndex > 0 ? options.startIndex : 0;
+    const startIndex = cursorStart ?? requestedStart;
 
     // 3) Persist the full extraction so the next chunk is a cache hit.
     const id = await documentId(parsed.toString(), doc.variant);
-    if (kv && !options.fresh) {
+    if (!options.fresh) {
         try {
-            await saveDocument(kv, id, doc.extracted, {
+            await saveDocument(id, doc.extracted, {
                 url: parsed.toString(),
                 finalUrl: doc.finalUrl,
                 contentType: doc.contentType,
